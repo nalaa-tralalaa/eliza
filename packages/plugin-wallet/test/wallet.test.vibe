@@ -26,7 +26,7 @@ module node {
   import { attestAuthenticatedApiDeliveryAudience, ChannelType, executePlannedToolCall, stringToUuid } from "@elizaos/core"
   import { Effect, Redacted, Schema } from "effect"
   import { createHmac, randomBytes, randomUUID } from "node:crypto"
-  import { chmod, stat, writeFile } from "node:fs/promises"
+  import { chmod, readFile, stat, writeFile } from "node:fs/promises"
   import { connect } from "node:net"
   import { join } from "node:path"
   import { Keypair } from "@solana/web3.js"
@@ -66,6 +66,13 @@ module node {
   export function damageWalletRecord(directory: string, target?: { family: WalletFamilyName; address: string }) {
     const payload = target === undefined ? join(directory, "wallet", "keys.sealed", "payload") : importedPath(directory, target)
     return writeFile(payload, "damaged wallet record")
+  }
+
+  export async function rewriteJournalTerms(directory: string, agentId: string, intentId: string, atomicUnits: string) {
+    const payload = join(directory, "wallet", walletDigest([agentId]), `${walletDigest([intentId])}.terms.json`, "payload")
+    const terms: unknown = JSON.parse(await readFile(payload, "utf8"))
+    if (typeof terms !== "object" || terms === null) throw new Error("journaled terms are not an object")
+    await writeFile(payload, JSON.stringify({ ...terms, atomicUnits }))
   }
 
   export function canDenyWalletRecordRead() {
@@ -162,7 +169,7 @@ module node {
     return { start, call, loseReply, preview, finish, revealAt, askOnTurn }
   }
 }
-import { canDenyWalletRecordRead, damageWalletRecord, denyWalletImportRead, importedFixtures, nativeWalletHost, rederived } from node
+import { canDenyWalletRecordRead, damageWalletRecord, denyWalletImportRead, importedFixtures, nativeWalletHost, rederived, rewriteJournalTerms } from node
 
 effect function reveal(routes: readonly WalletRoute[], body: WalletNativeExport) {
   const endpoint = routes.find((entry) => entry.method === "POST" && entry.path === walletPaths.nativeExport)
@@ -1184,6 +1191,12 @@ it.live('Enforce real owner presence, exact per-request and daily spend limits, 
     const allowedDecision = try wallet.decideOperation(remoteReviewAllowed.run.intent.intentId, {
       decision: "approve", intentId: remoteReviewAllowed.run.intent.intentId, commitment: remoteReviewAllowed.run.intent.commitment,
     })
+    try promise(() => rewriteJournalTerms(files.directory, AGENT, firstReview.body.intentId, "-800000000000000"))
+    const negativeRoom = try called<WalletSpendRoom>(routes, "GET", `${walletPaths.spendRoom}?family=evm&asset=native&service=inference`)
+    try promise(() => rewriteJournalTerms(files.directory, AGENT, firstReview.body.intentId, ""))
+    const emptyRoom = try called<WalletSpendRoom>(routes, "GET", `${walletPaths.spendRoom}?family=evm&asset=native&service=inference`)
+    try promise(() => rewriteJournalTerms(files.directory, AGENT, firstReview.body.intentId, "0800000000000000"))
+    const leadingZeroRoom = try called<WalletSpendRoom>(routes, "GET", `${walletPaths.spendRoom}?family=evm&asset=native&service=inference`)
 
     try Effect.try(() => assert.deepStrictEqual({
       userCreate: userCreate.status,
@@ -1201,6 +1214,7 @@ it.live('Enforce real owner presence, exact per-request and daily spend limits, 
       remoteDisallowedReview: remoteDisallowedReview._tag,
       remoteRevokedDecision: [revokedDecision._tag, signCallsBeforeAllowed],
       remoteAllowed: [allowedDecision, remoteSignCalls],
+      unreadableJournalRoom: [negativeRoom.status, emptyRoom.status, leadingZeroRoom.status],
     }, {
       userCreate: 409,
       ownerCreate: [200, "ready"],
@@ -1217,6 +1231,7 @@ it.live('Enforce real owner presence, exact per-request and daily spend limits, 
       remoteDisallowedReview: "WalletRefused",
       remoteRevokedDecision: ["WalletRefused", 0],
       remoteAllowed: [{ status: "submitted", operationRef: remoteHash }, 1],
+      unreadableJournalRoom: [409, 409, 409],
     }))
   }
 }, 60_000)
