@@ -134,7 +134,10 @@ function startOfUtcDay(now: number): number {
 
 effect function parseAtomic(value: string, reason: string): bigint!WalletRefused {
   return try Effect.try({
-    try: () => BigInt(value),
+    try: () => {
+      if (!/^(?:0|[1-9][0-9]*)$/.test(value)) throw new Error(reason)
+      return BigInt(value)
+    },
     catch: () => new WalletRefused({ reason }),
   })
 }
